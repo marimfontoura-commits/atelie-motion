@@ -252,7 +252,9 @@ function effectPose(layer, t) {
 
 function layerPose(layer, t) {
   const p = effectPose(layer, t);
-  return {x: layer.x + p.x, y: layer.y + p.y, scale: layer.scale * p.scale, angle: layer.rotation + p.angle, opacity: layer.opacity * p.opacity};
+  // Antes do bloco começar a camada ainda não entrou em cena, como o ponto de entrada de uma camada em editores de vídeo.
+  const present = t >= layer.start - 1e-9;
+  return {x: layer.x + p.x, y: layer.y + p.y, scale: layer.scale * p.scale, angle: layer.rotation + p.angle, opacity: present ? layer.opacity * p.opacity : 0};
 }
 
 /* ---------- etapas e conflitos ---------- */
@@ -1233,6 +1235,7 @@ function sampleTimes(dur) {
   const times = [];
   const count = Math.min(6000, Math.ceil(dur * 60));
   for (let i = 0; i <= count; i++) times.push(dur * i / count);
+  for (const layer of state.layers) if (layer.start > 0 && layer.start <= dur) times.push(layer.start, Math.max(0, layer.start - .0005));
   for (const layer of state.layers) for (const c of layerClips(layer)) {
     for (let i = 0; i <= c.repeat; i++) {
       const b = c.start + i * c.duration;
