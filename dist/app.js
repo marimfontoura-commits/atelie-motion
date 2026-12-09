@@ -1361,6 +1361,195 @@ async function exportSvg() {
 }
 
 /* =========================================================================
+   Exportação MP4 (WebCodecs + um muxer MP4 mínimo, sem bibliotecas)
+   ========================================================================= */
+
+const MP4_FPS = 30;
+const MAX_VIDEO_SIDE = 4096; // limite prático do H.264 nos navegadores
+
+function mp4Box(type, ...parts) {
+  const size = 8 + parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, size);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let offset = 8;
+  for (const p of parts) { out.set(p, offset); offset += p.length; }
+  return out;
+}
+function mp4Bytes(spec) {
+  // spec: lista de [bits, valor]; bits 8, 16 ou 32
+  const length = spec.reduce((sum, [bits]) => sum + bits / 8, 0);
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const [bits, value] of spec) {
+    if (bits === 8) view.setUint8(offset, value);
+    else if (bits === 16) view.setUint16(offset, value);
+    else view.setUint32(offset, value >>> 0);
+    offset += bits / 8;
+  }
+  return out;
+}
+const MATRIX = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000].map(v => [32, v]);
+
+function muxMp4({width, height, fps, samples, avcC}) {
+  const timescale = fps * 1000;
+  const delta = 1000;
+  const duration = samples.length * delta;
+  const ftyp = mp4Box('ftyp', new TextEncoder().encode('isom'), mp4Bytes([[32, 512]]), new TextEncoder().encode('isomiso2avc1mp41'));
+  const dataSize = samples.reduce((sum, s) => sum + s.data.length, 0);
+  const mdatHeader = mp4Bytes([[32, dataSize + 8], [8, 0x6d], [8, 0x64], [8, 0x61], [8, 0x74]]);
+  const chunkOffset = ftyp.length + 8;
+
+  const mvhd = mp4Box('mvhd', mp4Bytes([[32, 0], [32, 0], [32, 0], [32, timescale], [32, duration], [32, 0x00010000], [16, 0x0100], [16, 0], [32, 0], [32, 0], ...MATRIX, [32, 0], [32, 0], [32, 0], [32, 0], [32, 0], [32, 0], [32, 2]]));
+  const tkhd = mp4Box('tkhd', mp4Bytes([[32, 3], [32, 0], [32, 0], [32, 1], [32, 0], [32, duration], [32, 0], [32, 0], [16, 0], [16, 0], [16, 0], [16, 0], ...MATRIX, [32, width * 65536], [32, height * 65536]]));
+  const mdhd = mp4Box('mdhd', mp4Bytes([[32, 0], [32, 0], [32, 0], [32, timescale], [32, duration], [16, 0x55c4], [16, 0]]));
+  const hdlr = mp4Box('hdlr', mp4Bytes([[32, 0], [32, 0]]), new TextEncoder().encode('vide'), mp4Bytes([[32, 0], [32, 0], [32, 0]]), new TextEncoder().encode('VideoHandler\0'));
+  const vmhd = mp4Box('vmhd', mp4Bytes([[32, 1], [16, 0], [16, 0], [16, 0], [16, 0]]));
+  const dinf = mp4Box('dinf', mp4Box('dref', mp4Bytes([[32, 0], [32, 1]]), mp4Box('url ', mp4Bytes([[32, 1]]))));
+  const avc1 = mp4Box('avc1',
+    mp4Bytes([[32, 0], [16, 0], [16, 1], [16, 0], [16, 0], [32, 0], [32, 0], [32, 0], [16, width], [16, height], [32, 0x00480000], [32, 0x00480000], [32, 0], [16, 1]]),
+    new Uint8Array(32),
+    mp4Bytes([[16, 0x0018], [16, 0xffff]]),
+    mp4Box('avcC', avcC));
+  const stsd = mp4Box('stsd', mp4Bytes([[32, 0], [32, 1]]), avc1);
+  const stts = mp4Box('stts', mp4Bytes([[32, 0], [32, 1], [32, samples.length], [32, delta]]));
+  const keys = samples.map((s, i) => s.key ? i + 1 : 0).filter(Boolean);
+  const stss = mp4Box('stss', mp4Bytes([[32, 0], [32, keys.length], ...keys.map(k => [32, k])]));
+  const stsc = mp4Box('stsc', mp4Bytes([[32, 0], [32, 1], [32, 1], [32, samples.length], [32, 1]]));
+  const stsz = mp4Box('stsz', mp4Bytes([[32, 0], [32, 0], [32, samples.length], ...samples.map(s => [32, s.data.length])]));
+  const stco = mp4Box('stco', mp4Bytes([[32, 0], [32, 1], [32, chunkOffset]]));
+  const stbl = mp4Box('stbl', stsd, stts, stss, stsc, stsz, stco);
+  const moov = mp4Box('moov', mvhd, mp4Box('trak', tkhd, mp4Box('mdia', mdhd, hdlr, mp4Box('minf', vmhd, dinf, stbl))));
+  return new Blob([ftyp, mdatHeader, ...samples.map(s => s.data), moov], {type: 'video/mp4'});
+}
+
+async function pickEncoderConfig(width, height, fps) {
+  const bitrate = Math.round(clamp(width * height * fps * .12, 1e6, 40e6));
+  for (const codec of ['avc1.640034', 'avc1.640033', 'avc1.4d0034', 'avc1.42e034', 'avc1.42e01f']) {
+    const config = {codec, width, height, bitrate, framerate: fps, avc: {format: 'avc'}};
+    try {
+      const support = await VideoEncoder.isConfigSupported(config);
+      if (support.supported) return support.config;
+    } catch { /* tenta o próximo */ }
+  }
+  return null;
+}
+
+function progressToast(message) {
+  const bar = el('span', {class: 'bar'}, el('i'));
+  const label = el('span', {}, message);
+  let cancelled = false;
+  const node = el('div', {class: 'toast'}, label, bar, el('button', {onclick: () => { cancelled = true; node.remove(); }}, 'Cancelar'));
+  $('toasts').append(node);
+  return {
+    set(fraction, text) { bar.firstChild.style.width = Math.round(fraction * 100) + '%'; if (text) label.textContent = text; },
+    get cancelled() { return cancelled; },
+    close() { node.remove(); }
+  };
+}
+
+let exportingVideo = false;
+async function exportMp4() {
+  settle();
+  if (exportingVideo) return;
+  const layers = [...state.layers].reverse().filter(l => l.visible && assets.has(l.assetId));
+  if (!layers.length) return toast('Importe uma imagem para exportar.', {warn: true});
+  if (!('VideoEncoder' in window)) return toast('Este navegador não gera MP4. Use Chrome, Edge ou Safari atualizado.', {warn: true});
+
+  // H.264 exige lados pares e tem limite de tamanho: ajusta mantendo a proporção.
+  const {width: W, height: H} = state.canvas;
+  const shrink = Math.min(1, MAX_VIDEO_SIDE / Math.max(W, H));
+  const width = Math.max(2, Math.round(W * shrink / 2) * 2);
+  const height = Math.max(2, Math.round(H * shrink / 2) * 2);
+  const fps = MP4_FPS;
+  const config = await pickEncoderConfig(width, height, fps);
+  if (!config) return toast('Não foi possível gerar vídeo nesse tamanho neste navegador.', {warn: true});
+
+  exportingVideo = true;
+  const progress = progressToast('Gerando MP4…');
+  try {
+    const images = new Map();
+    for (const layer of layers) {
+      const asset = assets.get(layer.assetId);
+      if (images.has(asset.id)) continue;
+      const img = new Image();
+      img.src = asset.src;
+      await img.decode();
+      images.set(asset.id, img);
+    }
+    const canvas = el('canvas', {width, height});
+    const ctx = canvas.getContext('2d', {alpha: false});
+    const k = width / W;
+    const draw = t => {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = state.canvas.background || '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      for (const layer of layers) {
+        const asset = assets.get(layer.assetId);
+        const p = layerPose(layer, t);
+        const opacity = clamp(p.opacity, 0, 1);
+        if (opacity <= 0 || p.scale <= 0) continue;
+        ctx.setTransform(k, 0, 0, k, 0, 0);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle * PI / 180);
+        ctx.scale(p.scale, p.scale);
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(images.get(asset.id), -asset.width / 2, -asset.height / 2, asset.width, asset.height);
+      }
+    };
+
+    const samples = [];
+    let avcC = null;
+    let failure = null;
+    const encoder = new VideoEncoder({
+      output(chunk, meta) {
+        if (meta?.decoderConfig?.description && !avcC) avcC = new Uint8Array(meta.decoderConfig.description);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        samples.push({data, key: chunk.type === 'key'});
+      },
+      error(e) { failure = e; }
+    });
+    encoder.configure(config);
+    const total = Math.max(1, Math.round(compDuration() * fps));
+    for (let i = 0; i < total; i++) {
+      if (progress.cancelled || failure) break;
+      draw(i / fps);
+      const frame = new VideoFrame(canvas, {timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps)});
+      encoder.encode(frame, {keyFrame: i % (fps * 2) === 0});
+      frame.close();
+      if (encoder.encodeQueueSize > 8) await new Promise(resolve => encoder.addEventListener('dequeue', resolve, {once: true}));
+      if (i % 5 === 0) {
+        progress.set(i / total, `Gerando MP4… ${Math.round(i / total * 100)}%`);
+        await new Promise(requestAnimationFrame);
+      }
+    }
+    if (progress.cancelled) { encoder.close(); return; }
+    await encoder.flush();
+    encoder.close();
+    if (failure || !avcC || !samples.length) throw failure || Error('sem dados');
+    progress.set(1, 'Salvando…');
+    const blob = muxMp4({width, height, fps, samples, avcC});
+    progress.close();
+    if (!await download(blob, safeFileName(state.name) + '.mp4', 'video/mp4')) return;
+    const notes = [];
+    if (!state.canvas.background) notes.push('fundo branco (MP4 não tem transparência)');
+    if (shrink < 1) notes.push(`reduzido para ${width} × ${height} px, o máximo do formato`);
+    else if (width !== W || height !== H) notes.push(`${width} × ${height} px, porque o vídeo pede medidas pares`);
+    toast(`MP4 exportado · ${secs(compDuration())} a ${fps} fps` + (notes.length ? ' · ' + notes.join(' · ') : ''), {timeout: notes.length ? 8000 : 4000});
+  } catch (error) {
+    progress.close();
+    toast('Não foi possível gerar o MP4 neste navegador.', {warn: true});
+    console.warn('MP4', error);
+  } finally {
+    exportingVideo = false;
+  }
+}
+
+/* =========================================================================
    Persistência
    ========================================================================= */
 
@@ -1522,7 +1711,8 @@ function closeMenus() {
 function bindEvents() {
   $('undo').onclick = undo;
   $('redo').onclick = redo;
-  $('export').onclick = exportSvg;
+  $('exportSvg').onclick = () => { closeMenus(); exportSvg(); };
+  $('exportMp4').onclick = () => { closeMenus(); exportMp4(); };
   $('newProject').onclick = () => { closeMenus(); newProject(); };
   $('saveProject').onclick = () => { closeMenus(); saveProjectFile(); };
   $('openProject').onclick = () => { closeMenus(); $('projectFile').click(); };
@@ -1623,7 +1813,7 @@ function onKey(event) {
   if (mod && key === 'z' && !typing) { event.preventDefault(); return event.shiftKey ? redo() : undo(); }
   if (mod && key === 'y' && !typing) { event.preventDefault(); return redo(); }
   if (mod && key === 's') { event.preventDefault(); return saveProjectFile(); }
-  if (mod && key === 'e') { event.preventDefault(); return exportSvg(); }
+  if (mod && key === 'e') { event.preventDefault(); $('exportMenu').open = true; return $('exportSvg').focus(); }
   if (mod && key === 'i') { event.preventDefault(); return $('file').click(); }
   if (typing) return;
   if (mod && key === 'd') { event.preventDefault(); return duplicateLayer(); }

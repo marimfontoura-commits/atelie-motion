@@ -41,7 +41,15 @@ input[type=number]:focus,input[type=text]:focus,select:focus{border-color:var(--
 .btn-group{display:flex;gap:4px}
 .primary{background:var(--accent);border:none;color:#19152b;font-weight:700}
 .primary:hover:not(:disabled){background:#e0d7ff}
-#export{display:flex;flex-direction:column;align-items:flex-start;padding:6px 14px;gap:1px}
+#export{display:flex;flex-direction:column;align-items:flex-start;padding:6px 14px;gap:1px;background:var(--accent);color:#19152b;border:none;font-weight:700}
+#export:hover,.export-menu[open] #export{background:#e0d7ff}
+.export-menu .menu-pop{min-width:270px}
+.menu-rich{gap:12px !important;justify-content:flex-start !important;padding:10px !important}
+.menu-rich strong{display:block;font-size:13.5px}
+.menu-rich small{display:block;font-size:12px;color:var(--muted);margin-top:2px;font-weight:400}
+.mi-icon{width:34px;height:34px;flex:none;display:grid;place-items:center;border-radius:9px;background:var(--accent-bg);color:var(--accent)}
+.toast .bar{width:120px;height:6px;border-radius:3px;background:#3a3b49;overflow:hidden}
+.toast .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .1s}
 #export small{font-size:11px;font-weight:500;opacity:.75}
 
 /* Layout */

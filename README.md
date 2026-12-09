@@ -6,7 +6,7 @@ Site estático: tudo fica em `dist/` (sem build). O Netlify publica `dist` diret
 ## Como funciona
 1. **Importe** imagens (botão, `Ctrl+I` ou arrastando para a janela). Cada uma vira uma camada.
 2. Cada camada tem uma faixa com três etapas: **Entrada · Principal · Saída**. Clique numa etapa e a biblioteca daquela etapa abre no painel da direita.
-3. **Exporte** o SVG. Ele sai no tamanho do canvas, e cada camada no tamanho em que está na cena.
+3. **Exporte** em **SVG animado** (leve, para sites) ou **vídeo MP4** (para redes e apresentações). Os dois saem no tamanho do canvas.
 
 ## Timeline
 - Clique numa etapa para escolher efeitos. Dá para ativar vários ao mesmo tempo; os que não combinam com os escolhidos (mexem na mesma propriedade) ficam esmaecidos com um ✕.
@@ -32,4 +32,6 @@ A v1 exportava sempre 960 × 600 e encaixava o objeto a 56% desse quadro, e SVGs
 - Atalhos: Espaço, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+D`, Delete, setas, `,` `.`, `Ctrl+E`.
 
 ## Exportação
-Um `<g>` por camada com `animateTransform` (translate, rotate, scale) e `animate` (opacity). Canais constantes viram atributos estáticos e os quadros são simplificados. IDs de SVGs vetoriais recebem prefixo por camada.
+**MP4**: gerado no próprio navegador com WebCodecs (H.264, 30 fps) e um muxer MP4 mínimo, sem servidor nem bibliotecas. Como MP4 não tem transparência, fundo transparente vira branco. O vídeo pede medidas pares e no máximo 4096 px no lado maior; o editor ajusta e avisa. Funciona em Chrome, Edge e Safari recentes.
+
+**SVG**: Um `<g>` por camada com `animateTransform` (translate, rotate, scale) e `animate` (opacity). Canais constantes viram atributos estáticos e os quadros são simplificados. IDs de SVGs vetoriais recebem prefixo por camada.

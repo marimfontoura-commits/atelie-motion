@@ -28,9 +28,13 @@
       </div>
     </details>
     <button id="helpBtn" class="icon" title="Como funciona" aria-label="Como funciona">?</button>
-    <button id="export" class="primary" title="Exportar SVG animado (Ctrl+E)">
-      <span>↓ Exportar SVG</span><small id="exportInfo"></small>
-    </button>
+    <details class="menu export-menu" id="exportMenu">
+      <summary class="primary" id="export" title="Exportar (Ctrl+E)"><span>↓ Exportar ▾</span><small id="exportInfo"></small></summary>
+      <div class="menu-pop" role="menu">
+        <button id="exportSvg" role="menuitem" class="menu-rich"><span class="mi-icon" aria-hidden="true">◇</span><span><strong>SVG animado</strong><small>Leve, para sites e apps</small></span></button>
+        <button id="exportMp4" role="menuitem" class="menu-rich"><span class="mi-icon" aria-hidden="true">▶</span><span><strong>Vídeo MP4</strong><small>Para redes sociais e apresentações</small></span></button>
+      </div>
+    </details>
   </div>
 </header>
 
@@ -149,7 +153,7 @@
       <dt><kbd>Delete</kbd></dt><dd>Limpar etapa ou excluir camada</dd>
       <dt><kbd>Setas</kbd></dt><dd>Mover camada (<kbd>Shift</kbd>: 10 px)</dd>
       <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Quadro a quadro</dd>
-      <dt><kbd>Ctrl</kbd> <kbd>E</kbd></dt><dd>Exportar SVG</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>E</kbd></dt><dd>Exportar</dd>
     </dl>
     <div class="dialog-actions"><button class="primary" value="close">Fechar</button></div>
   </form>
