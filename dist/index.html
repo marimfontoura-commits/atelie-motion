@@ -1,30 +1,158 @@
 <!doctype html>
 <html lang="pt-BR">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Combine presets e exporte seu SVG animado."><title>Ateliê Motion</title><link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Monte animações em camadas numa timeline e exporte um SVG animado no tamanho exato do seu canvas.">
+<title>Ateliê Motion</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%23c5b5ff%22/%3E%3Ctext x=%2216%22 y=%2223%22 font-size=%2220%22 text-anchor=%22middle%22 fill=%22%23161520%22%3E%E2%9C%B3%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+</head>
 <body>
-<header class="top"><div class="brand"><span class="mark">✳</span> Ateliê <strong>Motion</strong></div><button id="export" class="primary">↓ Exportar SVG</button></header>
-<main>
-<div class="intro"><h1>Editor de movimento</h1><p>Importe um objeto, combine movimentos e exporte um SVG animado.</p></div>
-<div class="workspace">
-<section class="card preview" aria-label="Prévia">
-<div class="panelhead"><h2>Prévia</h2><span id="size"></span></div>
-<div id="stage"><div id="viewport"><img id="object" alt="Objeto em animação"></div></div>
-<div class="transport"><button id="play" class="play" aria-label="Reproduzir">▶</button><input id="seek" type="range" min="0" max="1" step=".001" value="0" aria-label="Posição no tempo"><output id="time"></output><label class="loop"><input type="checkbox" id="loop" checked> Loop</label></div>
-<div class="track" id="track"></div>
-</section>
-<aside class="card inspector" aria-label="Configuração">
-<div class="panelhead"><h2>Objeto</h2></div>
-<div class="asset">
-<label id="drop" for="file" tabindex="0"><span class="upload">↑</span><span><strong id="filename">Objeto de exemplo</strong><small>Importar ou arrastar PNG, JPEG ou SVG</small></span><span class="swap" aria-hidden="true">↺</span></label>
-<input id="file" type="file" accept=".png,.jpg,.jpeg,.svg,image/png,image/jpeg,image/svg+xml" hidden>
-<p id="status" role="status" hidden></p>
-<div class="scale"><label for="scale">Escala do objeto</label><input id="scale" type="range" min="10" max="160" value="56"><output id="scaleValue" for="scale">56%</output></div>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true">✳</span><span>Ateliê <strong>Motion</strong></span></div>
+  <input id="projectName" class="project-name" value="Sem título" aria-label="Nome do projeto" spellcheck="false">
+  <div class="top-actions">
+    <div class="btn-group">
+      <button id="undo" class="icon" title="Desfazer (Ctrl+Z)" aria-label="Desfazer" disabled>↶</button>
+      <button id="redo" class="icon" title="Refazer (Ctrl+Shift+Z)" aria-label="Refazer" disabled>↷</button>
+    </div>
+    <details class="menu">
+      <summary>Projeto ▾</summary>
+      <div class="menu-pop" role="menu">
+        <button id="newProject" role="menuitem">Novo projeto</button>
+        <button id="openProject" role="menuitem">Abrir arquivo…</button>
+        <button id="saveProject" role="menuitem">Salvar cópia <kbd>Ctrl S</kbd></button>
+        <p>Salvo automaticamente neste navegador.</p>
+      </div>
+    </details>
+    <button id="helpBtn" class="icon" title="Como funciona" aria-label="Como funciona">?</button>
+    <button id="export" class="primary" title="Exportar SVG animado (Ctrl+E)">
+      <span>↓ Exportar SVG</span><small id="exportInfo"></small>
+    </button>
+  </div>
+</header>
+
+<div class="app" id="app">
+  <section class="panel viewer" aria-label="Prévia">
+    <div class="viewer-bar">
+      <button id="canvasBtn" class="canvas-btn" title="Tamanho e fundo do canvas"><span aria-hidden="true">▭</span> <strong id="canvasSize"></strong> <span class="chev" aria-hidden="true">▾</span></button>
+      <span class="grow"></span>
+      <span id="canvasZoom" class="muted"></span>
+      <div class="seg" role="group" aria-label="Zoom da prévia">
+        <button data-zoom="fit" aria-pressed="true">Ajustar</button>
+        <button data-zoom="1" aria-pressed="false">100%</button>
+      </div>
+    </div>
+    <div id="stage">
+      <div id="canvasWrap">
+        <div id="canvas"></div>
+        <div id="overlay"></div>
+      </div>
+      <button id="empty" class="dropzone" hidden>
+        <span class="dz-icon" aria-hidden="true">↑</span>
+        <strong>Importar imagem</strong>
+        <small>PNG, JPG ou SVG</small>
+      </button>
+    </div>
+    <div class="transport">
+      <button id="toStart" class="icon" title="Início (Home)" aria-label="Ir para o início">⇤</button>
+      <button id="play" class="play" title="Reproduzir (Espaço)" aria-label="Reproduzir">▶</button>
+      <output id="time" class="time"></output>
+      <label class="toggle" title="Repetir sem parar, na prévia e no SVG"><input type="checkbox" id="loop"> Loop</label>
+    </div>
+  </section>
+
+  <aside class="panel inspector" id="inspector" aria-label="Propriedades"></aside>
+
+  <div id="splitter" class="splitter" role="separator" aria-orientation="horizontal" aria-label="Redimensionar timeline" tabindex="0"></div>
+
+  <section class="panel timeline" aria-label="Timeline">
+    <div class="tl-toolbar">
+      <button id="addLayer" title="Importar imagens como camadas (Ctrl+I)">＋ Camada</button>
+      <span class="grow"></span>
+      <label class="dur" id="durField"><span id="durLabel">Duração total</span> <input id="compDuration" type="number" min="0.1" max="120" step="0.1"> <span id="durUnit">s</span></label>
+      <label class="zoom" title="Zoom da timeline"><span aria-hidden="true">−</span><input id="tlZoom" type="range" min="40" max="480" value="160" aria-label="Zoom da timeline"><span aria-hidden="true">+</span></label>
+    </div>
+    <div id="tlScroll" class="tl-scroll"><div id="tlContent" class="tl-content"></div></div>
+  </section>
 </div>
-<div class="panelhead motionhead"><h2>Movimento</h2></div>
-<div class="tabs" role="group" aria-label="Etapa da animação"><button data-stage="0">Entrada</button><button data-stage="1">Geral</button><button data-stage="2">Saída</button></div>
-<div class="settings"><p id="hint"></p><div id="presets"></div><label class="duration">Duração <span><input id="duration" type="number" min="0" max="20" step=".01" inputmode="decimal"> s</span></label></div>
-</aside>
-</div>
-<footer>O SVG reproduz a animação no navegador. A importação direta no Figma Design converte o SVG em camadas estáticas.</footer>
-</main>
-</body></html>
+
+<input id="file" type="file" accept=".png,.jpg,.jpeg,.svg,image/png,image/jpeg,image/svg+xml" multiple hidden>
+<input id="replaceFile" type="file" accept=".png,.jpg,.jpeg,.svg,image/png,image/jpeg,image/svg+xml" hidden>
+<input id="projectFile" type="file" accept=".json,application/json" hidden>
+<div id="dropOverlay" class="drop-overlay" hidden><div>Solte para importar</div></div>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+<dialog id="welcome" class="welcome" aria-labelledby="welcomeTitle">
+  <form method="dialog">
+    <h2 id="welcomeTitle">Anime em 3 passos</h2>
+    <ol class="steps">
+      <li>
+        <div class="step-art art-import" aria-hidden="true"><span>↑</span></div>
+        <strong>Importe</strong>
+        <small>Cada imagem vira uma camada</small>
+      </li>
+      <li>
+        <div class="step-art art-stages" aria-hidden="true"><i class="k-in"></i><i class="k-loop"></i><i class="k-out"></i></div>
+        <strong>Clique numa etapa</strong>
+        <small>Entrada, principal ou saída</small>
+      </li>
+      <li>
+        <div class="step-art art-export" aria-hidden="true"><span>↓</span></div>
+        <strong>Exporte</strong>
+        <small>SVG no tamanho do canvas</small>
+      </li>
+    </ol>
+    <div class="welcome-foot">
+      <label class="toggle"><input type="checkbox" id="welcomeHide"> Não mostrar de novo</label>
+      <button type="button" class="link" id="openShortcuts">Atalhos</button>
+      <button class="primary" value="ok">Começar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="canvasDialog" class="canvas-dialog" aria-labelledby="canvasTitle">
+  <form id="canvasForm">
+    <h2 id="canvasTitle">Canvas</h2>
+    <div id="presetGrid" class="preset-grid"></div>
+    <div class="size-row">
+      <label>Largura <input id="cw" type="number" min="1" max="8000" step="1"></label>
+      <button type="button" id="swapWH" class="icon" title="Trocar largura e altura" aria-label="Trocar largura e altura">⇄</button>
+      <label>Altura <input id="ch" type="number" min="1" max="8000" step="1"></label>
+      <span class="muted">px</span>
+    </div>
+    <div class="bg-row">
+      <span>Fundo</span>
+      <div class="seg" role="group" aria-label="Fundo">
+        <button type="button" id="bgNone">Transparente</button>
+        <button type="button" id="bgColor">Cor</button>
+      </div>
+      <input type="color" id="bgPicker" class="swatch" aria-label="Cor de fundo" hidden>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="canvasCancel">Cancelar</button>
+      <button type="submit" class="primary">Aplicar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="help" aria-labelledby="helpTitle">
+  <form method="dialog">
+    <h2 id="helpTitle">Atalhos</h2>
+    <dl>
+      <dt><kbd>Espaço</kbd></dt><dd>Reproduzir / pausar</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>Desfazer</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Z</kbd></dt><dd>Refazer</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>D</kbd></dt><dd>Duplicar camada</dd>
+      <dt><kbd>Delete</kbd></dt><dd>Limpar etapa ou excluir camada</dd>
+      <dt><kbd>Setas</kbd></dt><dd>Mover camada (<kbd>Shift</kbd>: 10 px)</dd>
+      <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Quadro a quadro</dd>
+      <dt><kbd>Ctrl</kbd> <kbd>E</kbd></dt><dd>Exportar SVG</dd>
+    </dl>
+    <div class="dialog-actions"><button class="primary" value="close">Fechar</button></div>
+  </form>
+</dialog>
+</body>
+</html>
