@@ -1265,7 +1265,10 @@ function simplify(times, values, eps) {
   return keep;
 }
 
-function channel(type, times, dur, values, eps, timing, attrFor) {
+/* attr é o que fica escrito no SVG sem animação. Programas que importam o SVG parado,
+   como o Figma, mostram só isso: por isso é a pose de repouso da camada, não o primeiro quadro
+   (que numa entrada costuma estar invisível ou pequeno). No navegador a animação substitui esse valor. */
+function channel(type, times, dur, values, eps, timing, attrFor, rest) {
   const first = values[0];
   if (values.every(v => v.every((x, d) => Math.abs(x - first[d]) <= eps[d]))) return {attr: attrFor(first), anim: ''};
   const keep = simplify(times, values, eps);
@@ -1274,7 +1277,7 @@ function channel(type, times, dur, values, eps, timing, attrFor) {
   const anim = type === 'opacity'
     ? `<animate attributeName="opacity" ${timing} keyTimes="${keyTimes.join(';')}" values="${vals}"/>`
     : `<animateTransform attributeName="transform" type="${type}" ${timing} keyTimes="${keyTimes.join(';')}" values="${vals}"/>`;
-  return {attr: attrFor(first), anim};
+  return {attr: attrFor(rest), anim};
 }
 
 function prefixIds(markup, prefix) {
@@ -1315,10 +1318,10 @@ function buildSvg() {
     if (!layer.visible || !asset) return;
     const poses = times.map(t => layerPose(layer, t));
     for (let i = 1; i < poses.length; i++) poses[i].angle += Math.round((poses[i - 1].angle - poses[i].angle) / 360) * 360;
-    const tr = channel('translate', times, dur, poses.map(p => [p.x, p.y]), [.05, .05], timing, v => `translate(${fmt(v[0], 3)} ${fmt(v[1], 3)})`);
-    const ro = channel('rotate', times, dur, poses.map(p => [p.angle]), [.05], timing, v => `rotate(${fmt(v[0], 3)})`);
-    const sc = channel('scale', times, dur, poses.map(p => [Math.max(0, p.scale)]), [.0005], timing, v => `scale(${fmt(v[0], 4)})`);
-    const op = channel('opacity', times, dur, poses.map(p => [clamp(p.opacity, 0, 1)]), [.002], timing, v => fmt(v[0], 3));
+    const tr = channel('translate', times, dur, poses.map(p => [p.x, p.y]), [.05, .05], timing, v => `translate(${fmt(v[0], 3)} ${fmt(v[1], 3)})`, [layer.x, layer.y]);
+    const ro = channel('rotate', times, dur, poses.map(p => [p.angle]), [.05], timing, v => `rotate(${fmt(v[0], 3)})`, [layer.rotation]);
+    const sc = channel('scale', times, dur, poses.map(p => [Math.max(0, p.scale)]), [.0005], timing, v => `scale(${fmt(v[0], 4)})`, [layer.scale]);
+    const op = channel('opacity', times, dur, poses.map(p => [clamp(p.opacity, 0, 1)]), [.002], timing, v => fmt(v[0], 3), [layer.opacity]);
     layers.push(`<g id="${escapeXml(('camada-' + (index + 1) + '-' + layer.name).replace(/[^\p{L}\p{N}_-]+/gu, '-'))}">` +
       `<g transform="${tr.attr}">${tr.anim}<g transform="${ro.attr}">${ro.anim}<g transform="${sc.attr}">${sc.anim}<g opacity="${op.attr}">${op.anim}${artwork(asset, index)}</g></g></g></g></g>`);
   });
