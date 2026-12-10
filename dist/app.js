@@ -170,8 +170,9 @@ function settle() {
   commit(before);
   renderLight();
 }
-function restore(json) {
+function restore(json, selection = null) {
   state = JSON.parse(json);
+  if (selection && getLayer(selection.layer)) Object.assign(sel, selection);
   if (!getLayer(sel.layer)) { sel.layer = null; sel.stage = null; }
   ui.t = Math.min(ui.t, compDuration());
   ui.inspectorKey = '';
@@ -182,14 +183,14 @@ function undo() {
   settle();
   const prev = history.undo.pop();
   if (!prev) return;
-  history.redo.push(snapshot());
+  history.redo.push({json: snapshot(), sel: {...sel}});
   restore(prev);
 }
 function redo() {
   const next = history.redo.pop();
   if (!next) return;
   history.undo.push(snapshot());
-  restore(next);
+  restore(next.json, next.sel);
 }
 function changed() {
   $('undo').disabled = !history.undo.length;
@@ -339,7 +340,113 @@ function vectorSource(root, viewBox) {
   while (walker.nextNode()) remove.push(walker.currentNode);
   remove.forEach(node => node.remove());
   group.append(...copy.childNodes);
-  return {markup: new XMLSerializer().serializeToString(group), viewBox};
+  return {markup: new XMLSerializer().serializeToString(group), viewBox, par: root.getAttribute('preserveAspectRatio') || 'xMidYMid meet'};
+}
+
+/* SVGs do Illustrator e afins usam <style> com classes. Copia cada regra para o atributo style
+   dos elementos (a ordem das regras é respeitada; o style que já existia vence), para o SVG
+   continuar vetorial na exportação em vez de virar imagem. */
+function inlineStyles(root) {
+  const blocks = [...root.querySelectorAll('style')];
+  if (!blocks.length) return root;
+  const copy = root.cloneNode(true);
+  const sheet = new CSSStyleSheet();
+  try { sheet.replaceSync([...copy.querySelectorAll('style')].map(n => n.textContent).join('\n')); } catch { return root; }
+  const extra = new Map();
+  for (const rule of sheet.cssRules) {
+    if (!(rule instanceof CSSStyleRule)) return root; // @font-face, @media… ficam no modo imagem
+    let nodes;
+    try { nodes = copy.querySelectorAll(rule.selectorText); } catch { return root; }
+    for (const node of nodes) extra.set(node, (extra.get(node) || '') + rule.style.cssText);
+  }
+  for (const [node, css] of extra) node.setAttribute('style', css + (node.getAttribute('style') || ''));
+  copy.querySelectorAll('style').forEach(n => n.remove());
+  return copy;
+}
+
+/* ---------- imagens bitmap ---------- */
+function sniffRaster(bytes) {
+  const ascii = (a, b) => String.fromCharCode(...bytes.subarray(a, b));
+  if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (ascii(0, 4) === 'GIF8') return 'image/gif';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp';
+  if (ascii(0, 2) === 'BM') return 'image/bmp';
+  if (ascii(4, 8) === 'ftyp' && /avi[fs]/.test(ascii(8, 12))) return 'image/avif';
+  return null;
+}
+
+// Orientação EXIF de fotos de celular (1 = normal).
+function jpegOrientation(bytes) {
+  let i = 2;
+  while (i + 10 < bytes.length && bytes[i] === 0xff) {
+    const marker = bytes[i + 1];
+    const length = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (marker === 0xda) break;
+    if (marker === 0xe1 && String.fromCharCode(...bytes.subarray(i + 4, i + 8)) === 'Exif') {
+      const t = i + 10;
+      const le = bytes[t] === 0x49;
+      const u16 = o => le ? bytes[o] | (bytes[o + 1] << 8) : (bytes[o] << 8) | bytes[o + 1];
+      const u32 = o => (le ? bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16) | (bytes[o + 3] << 24) : (bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+      const ifd = t + u32(t + 4);
+      for (let k = 0, n = u16(ifd); k < n; k++) {
+        const entry = ifd + 2 + k * 12;
+        if (entry + 10 > bytes.length) break;
+        if (u16(entry) === 0x0112) return u16(entry + 8) || 1;
+      }
+      return 1;
+    }
+    i += 2 + length;
+  }
+  return 1;
+}
+
+function dataUrlHead(src, max = 1 << 17) {
+  const m = /^data:[^,]*;base64,/.exec(src);
+  if (!m) return null;
+  const b64 = src.slice(m[0].length, m[0].length + Math.ceil(max / 3) * 4).replace(/[^A-Za-z0-9+/]/g, '');
+  const binary = atob(b64.slice(0, Math.floor(b64.length / 4) * 4));
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
+async function bakeRaster(src, type) {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  const canvas = el('canvas', {width: img.naturalWidth, height: img.naturalHeight});
+  canvas.getContext('2d').drawImage(img, 0, 0); // o navegador já aplica a rotação EXIF aqui
+  return canvas.toDataURL(type, .92);
+}
+
+/* Deixa o bitmap num formato que qualquer programa (Figma, Illustrator, players) lê igual ao
+   navegador: tipo declarado igual ao conteúdo, só PNG ou JPEG, e rotação EXIF já aplicada. */
+async function normalizeRasterSrc(src, head) {
+  const type = sniffRaster(head);
+  if (!type) return null;
+  const labelled = src.replace(/^data:[^;,]*/, 'data:' + type);
+  if (type === 'image/png') return labelled;
+  if (type === 'image/jpeg') return jpegOrientation(head) > 1 ? bakeRaster(labelled, 'image/jpeg') : labelled;
+  return bakeRaster(labelled, 'image/png');
+}
+
+// Projetos salvos antes dessas correções: arruma as imagens ao abrir.
+async function normalizeStoredAssets(list) {
+  for (const asset of list) {
+    try {
+      if (!asset?.src?.startsWith('data:')) continue;
+      if (asset.src.startsWith('data:image/svg+xml')) {
+        if (asset.vector && asset.vector.par === undefined) {
+          const text = new TextDecoder().decode(dataUrlHead(asset.src, 1 << 20));
+          const root = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
+          asset.vector.par = root.getAttribute?.('preserveAspectRatio') || 'xMidYMid meet';
+        }
+        continue;
+      }
+      const head = dataUrlHead(asset.src);
+      const fixed = head && await normalizeRasterSrc(asset.src, head);
+      if (fixed) asset.src = fixed;
+    } catch { /* mantém como estava */ }
+  }
 }
 
 function readUrl(blob, type) {
@@ -353,17 +460,18 @@ function readUrl(blob, type) {
 
 async function loadAsset(file) {
   const name = file.name || 'imagem';
-  const extension = name.split('.').pop().toLowerCase();
-  const type = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', svg: 'image/svg+xml'}[extension] ||
-    ({'image/png': 'image/png', 'image/jpeg': 'image/jpeg', 'image/svg+xml': 'image/svg+xml'})[file.type];
-  if (!type) throw Error(`“${name}” não é PNG, JPG ou SVG.`);
-  let blob = file;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const looksSvg = /\.svg$/i.test(name) || file.type === 'image/svg+xml' || /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(new TextDecoder().decode(bytes.subarray(0, 4096)));
+  const rasterType = looksSvg ? null : sniffRaster(bytes);
+  if (!looksSvg && !rasterType) throw Error(`“${name}” não é uma imagem PNG, JPG ou SVG.`);
+  const type = looksSvg ? 'image/svg+xml' : rasterType;
+  let blob = new Blob([bytes], {type});
   let svgRoot = null;
   let viewBox = null;
   let width = null;
   let height = null;
   if (type === 'image/svg+xml') {
-    const doc = new DOMParser().parseFromString(await file.text(), 'image/svg+xml');
+    const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'image/svg+xml');
     const root = doc.documentElement;
     if (root.localName !== 'svg' || doc.querySelector('parsererror')) throw Error(`“${name}” não é um SVG válido.`);
     const values = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
@@ -385,7 +493,8 @@ async function loadAsset(file) {
       svgRoot = root;
     }
   }
-  const src = await readUrl(blob, type);
+  let src = await readUrl(blob, type);
+  if (!looksSvg) src = await normalizeRasterSrc(src, bytes);
   const probe = new Image();
   probe.src = src;
   await probe.decode();
@@ -394,7 +503,7 @@ async function loadAsset(file) {
   if (!width || !height) throw Error(`Não foi possível ler o tamanho de “${name}”.`);
   width = r2(width);
   height = r2(height);
-  const vector = svgRoot ? vectorSource(svgRoot, viewBox ?? [0, 0, width, height]) : null;
+  const vector = svgRoot ? vectorSource(inlineStyles(svgRoot), viewBox ?? [0, 0, width, height]) : null;
   const asset = {id: uid(), name, src, width, height, vector, vectorFallback: Boolean(svgRoot && !vector)};
   assets.set(asset.id, asset);
   return asset;
@@ -591,8 +700,19 @@ function renderFrame() {
   const {width: W, height: H} = state.canvas;
   const r = ui.ratio = computeRatio();
   const wrap = $('canvasWrap');
-  wrap.style.width = W * r + 'px';
-  wrap.style.height = H * r + 'px';
+  const size = `${W * r}x${H * r}`;
+  if (wrap.dataset.size !== size || ui.snapDirty) {
+    // Centralizado com margin:auto o canvas pode cair em meio pixel e a arte fica borrada na tela.
+    wrap.dataset.size = size;
+    ui.snapDirty = false;
+    wrap.style.width = W * r + 'px';
+    wrap.style.height = H * r + 'px';
+    wrap.style.translate = '0px 0px';
+    const box = wrap.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const off = v => (Math.round(v * dpr) / dpr) - v;
+    wrap.style.translate = `${off(box.left)}px ${off(box.top)}px`;
+  }
   for (const img of $('canvas').querySelectorAll('.layer')) {
     const layer = getLayer(img.dataset.layer);
     const asset = layer && assets.get(layer.assetId);
@@ -672,13 +792,12 @@ function buildTimeline() {
     const eye = el('button', {class: 'eye', title: layer.visible ? 'Ocultar' : 'Mostrar', 'aria-label': (layer.visible ? 'Ocultar ' : 'Mostrar ') + layer.name, 'aria-pressed': String(layer.visible)}, layer.visible ? '◉' : '○');
     eye.onclick = event => { event.stopPropagation(); mutate(() => { layer.visible = !layer.visible; }); };
     const name = el('span', {class: 'lname', title: 'Duplo clique para renomear'}, layer.name);
-    name.ondblclick = event => { event.stopPropagation(); renameLayer(layer, name); };
     const head = el('div', {class: 'tl-head', draggable: 'true'},
       el('span', {class: 'grip', 'aria-hidden': 'true', title: 'Arraste para reordenar'}, '⋮⋮'),
       eye,
       asset ? el('img', {class: 'thumb', src: asset.src, alt: ''}) : null,
       name);
-    head.onclick = () => select(layer.id, null);
+    head.onclick = () => { if (sel.layer !== layer.id || sel.stage) select(layer.id, null); };
     bindLayerReorder(head, row, layer);
 
     const track = el('div', {class: 'tl-track', style: {width: trackWidth + 'px'}});
@@ -1296,11 +1415,23 @@ function prefixIds(markup, prefix) {
   return [...root.childNodes].map(n => new XMLSerializer().serializeToString(n)).join('');
 }
 
+/* Como o navegador encaixa o viewBox na caixa width × height (preserveAspectRatio). */
+function viewBoxFit(par, w, h, width, height) {
+  const [align = 'xMidYMid', mode = 'meet'] = String(par || '').replace(/^\s*defer\s+/, '').trim().split(/\s+/).filter(Boolean);
+  if (align === 'none') return {sx: width / w, sy: height / h, tx: 0, ty: 0, slice: false};
+  const s = mode === 'slice' ? Math.max(width / w, height / h) : Math.min(width / w, height / h);
+  const f = part => part === 'Mid' ? .5 : part === 'Max' ? 1 : 0;
+  return {sx: s, sy: s, tx: (width - w * s) * f(align.slice(1, 4)), ty: (height - h * s) * f(align.slice(5, 8)), slice: mode === 'slice'};
+}
+
 function artwork(asset, index) {
   const {width, height} = asset;
   if (asset.vector) {
-    const {markup, viewBox: [x, y, w, h]} = asset.vector;
-    return `<g transform="translate(${fmt(-width / 2)} ${fmt(-height / 2)}) scale(${fmt(width / w, 6)} ${fmt(height / h, 6)}) translate(${fmt(-x)} ${fmt(-y)})">${prefixIds(markup, `l${index}-`)}</g>`;
+    const {markup, viewBox: [x, y, w, h], par} = asset.vector;
+    const fit = viewBoxFit(par, w, h, width, height);
+    const body = `<g transform="translate(${fmt(-width / 2 + fit.tx)} ${fmt(-height / 2 + fit.ty)}) scale(${fmt(fit.sx, 6)} ${fmt(fit.sy, 6)}) translate(${fmt(-x)} ${fmt(-y)})">${prefixIds(markup, `l${index}-`)}</g>`;
+    if (!fit.slice) return body;
+    return `<clipPath id="l${index}-box"><rect x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}"/></clipPath><g clip-path="url(#l${index}-box)">${body}</g>`;
   }
   return `<image x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}" preserveAspectRatio="none" href="${asset.src}" xlink:href="${asset.src}"/>`;
 }
@@ -1464,8 +1595,8 @@ async function exportMp4() {
   // H.264 exige lados pares e tem limite de tamanho: ajusta mantendo a proporção.
   const {width: W, height: H} = state.canvas;
   const shrink = Math.min(1, MAX_VIDEO_SIDE / Math.max(W, H));
-  const width = Math.max(2, Math.round(W * shrink / 2) * 2);
-  const height = Math.max(2, Math.round(H * shrink / 2) * 2);
+  const width = Math.max(2, Math.ceil(W * shrink / 2) * 2);
+  const height = Math.max(2, Math.ceil(H * shrink / 2) * 2);
   const fps = MP4_FPS;
   const config = await pickEncoderConfig(width, height, fps);
   if (!config) return toast('Não foi possível gerar vídeo nesse tamanho neste navegador.', {warn: true});
@@ -1473,36 +1604,7 @@ async function exportMp4() {
   exportingVideo = true;
   const progress = progressToast('Gerando MP4…');
   try {
-    const images = new Map();
-    for (const layer of layers) {
-      const asset = assets.get(layer.assetId);
-      if (images.has(asset.id)) continue;
-      const img = new Image();
-      img.src = asset.src;
-      await img.decode();
-      images.set(asset.id, img);
-    }
-    const canvas = el('canvas', {width, height});
-    const ctx = canvas.getContext('2d', {alpha: false});
-    const k = width / W;
-    const draw = t => {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = state.canvas.background || '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-      for (const layer of layers) {
-        const asset = assets.get(layer.assetId);
-        const p = layerPose(layer, t);
-        const opacity = clamp(p.opacity, 0, 1);
-        if (opacity <= 0 || p.scale <= 0) continue;
-        ctx.setTransform(k, 0, 0, k, 0, 0);
-        ctx.translate(p.x, p.y);
-        ctx.rotate(p.angle * PI / 180);
-        ctx.scale(p.scale, p.scale);
-        ctx.globalAlpha = opacity;
-        ctx.drawImage(images.get(asset.id), -asset.width / 2, -asset.height / 2, asset.width, asset.height);
-      }
-    };
+    const {canvas, draw} = await frameRenderer(width, height, {opaque: true, scale: shrink});
 
     const samples = [];
     let avcC = null;
@@ -1541,12 +1643,322 @@ async function exportMp4() {
     const notes = [];
     if (!state.canvas.background) notes.push('fundo branco (MP4 não tem transparência)');
     if (shrink < 1) notes.push(`reduzido para ${width} × ${height} px, o máximo do formato`);
-    else if (width !== W || height !== H) notes.push(`${width} × ${height} px, porque o vídeo pede medidas pares`);
+    else if (width !== W || height !== H) notes.push(`${width} × ${height} px: o MP4 só aceita medidas pares, a arte ficou em 100% e a sobra leva a cor de fundo`);
     toast(`MP4 exportado · ${secs(compDuration())} a ${fps} fps` + (notes.length ? ' · ' + notes.join(' · ') : ''), {timeout: notes.length ? 8000 : 4000});
   } catch (error) {
     progress.close();
     toast('Não foi possível gerar o MP4 neste navegador.', {warn: true});
     console.warn('MP4', error);
+  } finally {
+    exportingVideo = false;
+  }
+}
+
+/* ---------- quadros em bitmap (MP4 e GIF usam o mesmo desenho) ---------- */
+/* scale: quanto o canvas é reduzido (1 = tamanho real). Largura e altura podem ter 1 px a mais
+   que o canvas (MP4 exige medidas pares): a arte nunca é esticada, a sobra recebe o fundo. */
+async function frameRenderer(width, height, {opaque, scale = 1}) {
+  const layers = [...state.layers].reverse().filter(l => l.visible && assets.has(l.assetId));
+  const images = new Map();
+  for (const layer of layers) {
+    const asset = assets.get(layer.assetId);
+    if (images.has(asset.id)) continue;
+    const img = new Image();
+    img.src = asset.src;
+    await img.decode();
+    images.set(asset.id, img);
+  }
+  const canvas = el('canvas', {width, height});
+  const ctx = canvas.getContext('2d', {alpha: !opaque, willReadFrequently: !opaque || undefined});
+  ctx.imageSmoothingQuality = 'high';
+  const kx = scale, ky = scale;
+  const fill = state.canvas.background || (opaque ? '#ffffff' : null);
+  return {
+    canvas,
+    ctx,
+    draw(t) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      if (fill) { ctx.fillStyle = fill; ctx.fillRect(0, 0, width, height); }
+      else ctx.clearRect(0, 0, width, height);
+      for (const layer of layers) {
+        const asset = assets.get(layer.assetId);
+        const p = layerPose(layer, t);
+        const opacity = clamp(p.opacity, 0, 1);
+        if (opacity <= 0 || p.scale <= 0) continue;
+        ctx.setTransform(kx, 0, 0, ky, 0, 0);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle * PI / 180);
+        ctx.scale(p.scale, p.scale);
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(images.get(asset.id), -asset.width / 2, -asset.height / 2, asset.width, asset.height);
+      }
+    }
+  };
+}
+
+/* =========================================================================
+   Exportação GIF (paleta por median cut, LZW próprio, sem bibliotecas)
+   ========================================================================= */
+
+const GIF_FPS = 25;
+const MAX_GIF_SIDE = 2000;
+const GIF_CLEAR = 255; // índice reservado para transparência
+
+class ByteWriter {
+  constructor(size = 1 << 16) { this.buf = new Uint8Array(size); this.length = 0; }
+  ensure(n) {
+    if (this.length + n <= this.buf.length) return;
+    let size = this.buf.length * 2;
+    while (size < this.length + n) size *= 2;
+    const next = new Uint8Array(size);
+    next.set(this.buf.subarray(0, this.length));
+    this.buf = next;
+  }
+  byte(v) { this.ensure(1); this.buf[this.length++] = v; }
+  u16(v) { this.byte(v & 255); this.byte((v >> 8) & 255); }
+  bytes(arr) { this.ensure(arr.length); this.buf.set(arr, this.length); this.length += arr.length; }
+  text(str) { for (const c of str) this.byte(c.charCodeAt(0)); }
+  result() { return this.buf.slice(0, this.length); }
+}
+
+const bin5 = (r, g, b) => ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+
+function medianCut(hist, sums, maxColors) {
+  const bins = [];
+  for (let i = 0; i < hist.length; i++) if (hist[i]) bins.push(i);
+  if (!bins.length) return [[0, 0, 0]];
+  const channel = (b, c) => c === 0 ? b >> 10 : c === 1 ? (b >> 5) & 31 : b & 31;
+  const boxes = [bins];
+  while (boxes.length < maxColors) {
+    let best = -1, bestScore = 0, bestChannel = 0;
+    boxes.forEach((box, index) => {
+      if (box.length < 2) return;
+      const min = [31, 31, 31], max = [0, 0, 0];
+      let count = 0;
+      for (const b of box) {
+        count += hist[b];
+        for (let c = 0; c < 3; c++) {
+          const v = channel(b, c);
+          if (v < min[c]) min[c] = v;
+          if (v > max[c]) max[c] = v;
+        }
+      }
+      const ranges = max.map((v, c) => v - min[c]);
+      const c = ranges.indexOf(Math.max(...ranges));
+      const score = ranges[c] * Math.sqrt(count);
+      if (score > bestScore) { best = index; bestScore = score; bestChannel = c; }
+    });
+    if (best < 0) break;
+    const box = boxes[best].sort((a, b) => channel(a, bestChannel) - channel(b, bestChannel));
+    const total = box.reduce((sum, b) => sum + hist[b], 0);
+    let acc = 0, cut = 1;
+    for (let k = 0; k < box.length - 1; k++) {
+      acc += hist[box[k]];
+      if (acc >= total / 2) { cut = k + 1; break; }
+      cut = k + 1;
+    }
+    boxes.splice(best, 1, box.slice(0, cut), box.slice(cut));
+  }
+  return boxes.map(box => {
+    let count = 0;
+    const sum = [0, 0, 0];
+    for (const b of box) {
+      count += hist[b];
+      for (let c = 0; c < 3; c++) sum[c] += sums[b * 3 + c];
+    }
+    return sum.map(v => clamp(Math.round(v / count), 0, 255));
+  });
+}
+
+function paletteLookup(palette, hist, sums) {
+  const lut = new Uint8Array(32768);
+  for (let b = 0; b < 32768; b++) {
+    const n = hist[b];
+    const r = n ? sums[b * 3] / n : ((b >> 10) << 3) | 4;
+    const g = n ? sums[b * 3 + 1] / n : (((b >> 5) & 31) << 3) | 4;
+    const bl = n ? sums[b * 3 + 2] / n : ((b & 31) << 3) | 4;
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < palette.length; i++) {
+      const [pr, pg, pb] = palette[i];
+      const d = (pr - r) ** 2 * 2 + (pg - g) ** 2 * 4 + (pb - bl) ** 2 * 3;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    lut[b] = best;
+  }
+  return lut;
+}
+
+const lzwTable = new Int16Array(1 << 20);
+const lzwStamp = new Uint16Array(1 << 20);
+let lzwGeneration = 0;
+function lzwEncode(indices, out) {
+  const minCodeSize = 8;
+  const clearCode = 1 << minCodeSize, eoiCode = clearCode + 1;
+  let codeSize = minCodeSize + 1, nextCode = eoiCode + 1;
+  let bits = 0, shift = 0;
+  const block = new Uint8Array(255);
+  let blockLength = 0;
+  const pushByte = v => {
+    block[blockLength++] = v;
+    if (blockLength === 255) { out.byte(255); out.bytes(block); blockLength = 0; }
+  };
+  const emit = code => {
+    bits |= code << shift;
+    shift += codeSize;
+    while (shift >= 8) { pushByte(bits & 255); bits >>>= 8; shift -= 8; }
+  };
+  const resetTable = () => {
+    if (++lzwGeneration === 65536) { lzwStamp.fill(0); lzwGeneration = 1; }
+  };
+  out.byte(minCodeSize);
+  resetTable();
+  emit(clearCode);
+  let current = indices[0];
+  for (let i = 1; i < indices.length; i++) {
+    const k = indices[i];
+    const key = (current << 8) | k;
+    if (lzwStamp[key] === lzwGeneration) { current = lzwTable[key]; continue; }
+    emit(current);
+    if (nextCode === 4096) {
+      emit(clearCode);
+      nextCode = eoiCode + 1;
+      codeSize = minCodeSize + 1;
+      resetTable();
+    } else {
+      if (nextCode >= (1 << codeSize)) codeSize++;
+      lzwTable[key] = nextCode++;
+      lzwStamp[key] = lzwGeneration;
+    }
+    current = k;
+  }
+  emit(current);
+  emit(eoiCode);
+  if (shift > 0) pushByte(bits & 255);
+  if (blockLength) { out.byte(blockLength); out.bytes(block.subarray(0, blockLength)); }
+  out.byte(0);
+}
+
+async function exportGif() {
+  settle();
+  if (exportingVideo) return;
+  if (!state.layers.some(l => l.visible && assets.has(l.assetId))) return toast('Importe uma imagem para exportar.', {warn: true});
+  const {width: W, height: H} = state.canvas;
+  const shrink = Math.min(1, MAX_GIF_SIDE / Math.max(W, H));
+  const width = Math.max(1, Math.round(W * shrink));
+  const height = Math.max(1, Math.round(H * shrink));
+  const dur = compDuration();
+  const total = Math.max(1, Math.round(dur * GIF_FPS));
+  exportingVideo = true;
+  const progress = progressToast('Gerando GIF…');
+  const tick = async (fraction, label) => {
+    progress.set(fraction, `${label} ${Math.round(fraction * 100)}%`);
+    await new Promise(requestAnimationFrame);
+  };
+  try {
+    const renderer = await frameRenderer(width, height, {opaque: false, scale: Math.min(width / W, height / H)});
+    const pixels = width * height;
+    const step = Math.max(1, Math.floor(Math.sqrt(pixels * total / 4e6)));
+
+    // 1ª passada: cores usadas em toda a animação
+    const hist = new Uint32Array(32768);
+    const sums = new Float64Array(32768 * 3);
+    let transparent = false;
+    for (let i = 0; i < total; i++) {
+      if (progress.cancelled) return;
+      renderer.draw(i / GIF_FPS);
+      const data = renderer.ctx.getImageData(0, 0, width, height).data;
+      for (let p = (i % step) * 4; p < data.length; p += 4 * step) {
+        if (data[p + 3] < 128) { transparent = true; continue; }
+        const b = bin5(data[p], data[p + 1], data[p + 2]);
+        hist[b]++;
+        sums[b * 3] += data[p]; sums[b * 3 + 1] += data[p + 1]; sums[b * 3 + 2] += data[p + 2];
+      }
+      if (!transparent) for (let p = 3; p < data.length; p += 4 * 97) if (data[p] < 128) { transparent = true; break; }
+      if (i % 4 === 0) await tick(i / total * .4, 'Analisando cores…');
+    }
+    const palette = medianCut(hist, sums, 255);
+    const lut = paletteLookup(palette, hist, sums);
+
+    // 2ª passada: quadros indexados, só a área que mudou quando o fundo é opaco
+    const frames = [];
+    let previous = null;
+    for (let i = 0; i < total; i++) {
+      if (progress.cancelled) return;
+      renderer.draw(i / GIF_FPS);
+      const data = renderer.ctx.getImageData(0, 0, width, height).data;
+      const indices = new Uint8Array(pixels);
+      for (let p = 0, q = 0; q < pixels; p += 4, q++) {
+        indices[q] = data[p + 3] < 128 ? GIF_CLEAR : lut[bin5(data[p], data[p + 1], data[p + 2])];
+      }
+      const delay = Math.round((i + 1) * 100 / GIF_FPS) - Math.round(i * 100 / GIF_FPS);
+      let x0 = 0, y0 = 0, x1 = width - 1, y1 = height - 1;
+      if (previous) {
+        x0 = width; y0 = height; x1 = -1; y1 = -1;
+        for (let y = 0, q = 0; y < height; y++) {
+          for (let x = 0; x < width; x++, q++) {
+            if (indices[q] !== previous[q]) {
+              if (x < x0) x0 = x;
+              if (x > x1) x1 = x;
+              if (y < y0) y0 = y;
+              y1 = y;
+            }
+          }
+        }
+        if (x1 < 0) { frames.at(-1).delay += delay; continue; } // quadro igual ao anterior
+        if (transparent) { x0 = 0; y0 = 0; x1 = width - 1; y1 = height - 1; }
+      }
+      const w = x1 - x0 + 1, h = y1 - y0 + 1;
+      let crop = indices;
+      if (w !== width || h !== height) {
+        crop = new Uint8Array(w * h);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const q = (y + y0) * width + x + x0;
+            // sem fundo transparente: o que não mudou fica "furado" e mostra o quadro anterior
+            crop[y * w + x] = previous && indices[q] === previous[q] ? GIF_CLEAR : indices[q];
+          }
+        }
+      }
+      const body = new ByteWriter(Math.max(1024, w * h / 2));
+      body.byte(0x2c); body.u16(x0); body.u16(y0); body.u16(w); body.u16(h); body.byte(0);
+      lzwEncode(crop, body);
+      frames.push({delay, body: body.result()});
+      previous = indices;
+      if (i % 2 === 0) await tick(.4 + i / total * .6, 'Gerando GIF…');
+    }
+
+    const out = new ByteWriter(frames.reduce((sum, f) => sum + f.body.length + 8, 1024));
+    out.text('GIF89a');
+    out.u16(width); out.u16(height);
+    out.byte(0xf7); out.byte(GIF_CLEAR); out.byte(0);
+    for (let i = 0; i < 256; i++) {
+      const color = palette[i] || [0, 0, 0];
+      out.byte(color[0]); out.byte(color[1]); out.byte(color[2]);
+    }
+    if (state.loop) {
+      out.byte(0x21); out.byte(0xff); out.byte(11); out.text('NETSCAPE2.0');
+      out.byte(3); out.byte(1); out.u16(0); out.byte(0);
+    }
+    for (const frame of frames) {
+      // transparente: cada quadro limpa o anterior; opaco: o quadro anterior fica por baixo
+      out.byte(0x21); out.byte(0xf9); out.byte(4);
+      out.byte(((transparent ? 2 : 1) << 2) | 1);
+      out.u16(frame.delay); out.byte(GIF_CLEAR); out.byte(0);
+      out.bytes(frame.body);
+    }
+    out.byte(0x3b);
+    progress.close();
+    const blob = new Blob([out.result()], {type: 'image/gif'});
+    if (!await download(blob, safeFileName(state.name) + '.gif', 'image/gif')) return;
+    const notes = [];
+    if (shrink < 1) notes.push(`reduzido para ${width} × ${height} px`);
+    if (transparent) notes.push('fundo transparente com bordas sem suavização (limite do GIF)');
+    toast(`GIF exportado · ${width} × ${height} px · ${Math.max(1, Math.round(blob.size / 1024))} KB` + (notes.length ? ' · ' + notes.join(' · ') : ''), {timeout: notes.length ? 8000 : 4000});
+  } catch (error) {
+    progress.close();
+    toast('Não foi possível gerar o GIF.', {warn: true});
+    console.warn('GIF', error);
   } finally {
     exportingVideo = false;
   }
@@ -1643,6 +2055,7 @@ async function restoreSaved() {
   try {
     const saved = await idb.get(STORE_KEY);
     if (!saved?.state?.layers?.length) return false;
+    await normalizeStoredAssets(saved.assets || []);
     state = applyPayload(saved);
     return true;
   } catch {
@@ -1672,6 +2085,7 @@ async function openProjectFile(file) {
   if (!file) return;
   try {
     const payload = JSON.parse(await file.text());
+    await normalizeStoredAssets(payload.assets || []);
     const before = snapshot();
     state = applyPayload(payload);
     sel.layer = sel.stage = null;
@@ -1716,6 +2130,7 @@ function bindEvents() {
   $('redo').onclick = redo;
   $('exportSvg').onclick = () => { closeMenus(); exportSvg(); };
   $('exportMp4').onclick = () => { closeMenus(); exportMp4(); };
+  $('exportGif').onclick = () => { closeMenus(); exportGif(); };
   $('newProject').onclick = () => { closeMenus(); newProject(); };
   $('saveProject').onclick = () => { closeMenus(); saveProjectFile(); };
   $('openProject').onclick = () => { closeMenus(); $('projectFile').click(); };
@@ -1772,6 +2187,12 @@ function bindEvents() {
     updateChrome();
   });
   $('stage').onpointerdown = stagePointerDown;
+  // Delegado no container: o primeiro clique pode redesenhar a linha antes do segundo.
+  $('tlContent').addEventListener('dblclick', event => {
+    const name = event.target.closest('.lname');
+    const layer = name && getLayer(name.closest('.tl-row')?.dataset.layer);
+    if (layer) renameLayer(layer, name);
+  });
 
   let dragDepth = 0;
   const hasFiles = event => [...(event.dataTransfer?.types || [])].includes('Files');
@@ -1805,7 +2226,7 @@ function bindEvents() {
   };
 
   document.addEventListener('keydown', onKey);
-  new ResizeObserver(() => { renderFrame(); updateChrome(); }).observe($('stage'));
+  new ResizeObserver(() => { ui.snapDirty = true; renderFrame(); updateChrome(); }).observe($('stage'));
 }
 
 function onKey(event) {
