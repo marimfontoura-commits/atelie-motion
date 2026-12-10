@@ -129,6 +129,17 @@ async def main():
             res[t] = compare(previews[t], shot)
         report['svg'] = res
 
+        # Player de SVG do Figma: compõe toda animação com o transform fixo do elemento
+        figma = re.sub(r'<animateTransform (?![^>]*additive=)', '<animateTransform additive="sum" ', svg_path.read_text())
+        (OUT / 'figma-sim.svg').write_text(figma)
+        await sp.goto((OUT / 'figma-sim.svg').as_uri())
+        res = {}
+        for t in times:
+            await sp.evaluate(f'document.documentElement.pauseAnimations(); document.documentElement.setCurrentTime({t})')
+            await sp.wait_for_timeout(60)
+            res[t] = compare(previews[t], load(await sp.screenshot(clip={'x': 0, 'y': 0, 'width': W, 'height': H})))
+        report['figma_player'] = res
+
         # MP4
         res = {}
         for t in times:
@@ -175,7 +186,13 @@ async def main():
         report['static_rsvg_vs_rest'] = compare(rest, load(OUT / 'static-rsvg.png'))
         report['errors'] = errors
         await browser.close()
-    print(json.dumps(report, indent=1, ensure_ascii=False))
+    if '--summary' in sys.argv:
+        for k in ['svg', 'figma_player', 'mp4', 'gif']:
+            if k in report: print(f'{k:13} pior: {max(v["bad"] for v in report[k].values())}% de pixels diferentes')
+        print('svg parado   ', report['static_chrome_vs_rest']['bad'], '% (Chrome) ·', report['static_rsvg_vs_rest']['bad'], '% (renderizador externo)')
+        print('erros        ', report['errors'])
+    else:
+        print(json.dumps(report, indent=1, ensure_ascii=False))
 
 
 asyncio.run(main())

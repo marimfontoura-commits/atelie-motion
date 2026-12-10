@@ -1384,19 +1384,20 @@ function simplify(times, values, eps) {
   return keep;
 }
 
-/* attr é o que fica escrito no SVG sem animação. Programas que importam o SVG parado,
-   como o Figma, mostram só isso: por isso é a pose de repouso da camada, não o primeiro quadro
-   (que numa entrada costuma estar invisível ou pequeno). No navegador a animação substitui esse valor. */
-function channel(type, times, dur, values, eps, timing, attrFor, rest) {
-  const first = values[0];
-  if (values.every(v => v.every((x, d) => Math.abs(x - first[d]) <= eps[d]))) return {attr: attrFor(first), anim: ''};
+/* Cada canal grava a VARIAÇÃO em relação à pose de repouso, e a pose de repouso fica escrita
+   no próprio elemento. Assim o arquivo dá o mesmo resultado em qualquer leitor:
+   - parado (Figma sem tocar, Illustrator): só a pose de repouso, igual à prévia do editor;
+   - navegadores: additive="sum" compõe repouso × variação;
+   - o player de SVG do Figma, que sempre compõe a animação com o transform do elemento.
+   Antes a animação trazia valores absolutos: o Figma aplicava a escala duas vezes. */
+function channel(type, times, dur, values, identity, eps, timing) {
+  if (values.every(v => v.every((x, d) => Math.abs(x - identity[d]) <= eps[d]))) return '';
   const keep = simplify(times, values, eps);
   const keyTimes = keep.map((i, n) => n === 0 ? 0 : n === keep.length - 1 ? 1 : fmt(times[i] / dur, 6));
-  const vals = keep.map(i => values[i].map(v => fmt(v, 3)).join(' ')).join(';');
-  const anim = type === 'opacity'
+  const vals = keep.map(i => values[i].map(v => fmt(v, type === 'scale' ? 5 : 3)).join(' ')).join(';');
+  return type === 'opacity'
     ? `<animate attributeName="opacity" ${timing} keyTimes="${keyTimes.join(';')}" values="${vals}"/>`
-    : `<animateTransform attributeName="transform" type="${type}" ${timing} keyTimes="${keyTimes.join(';')}" values="${vals}"/>`;
-  return {attr: attrFor(rest), anim};
+    : `<animateTransform attributeName="transform" type="${type}" additive="sum" ${timing} keyTimes="${keyTimes.join(';')}" values="${vals}"/>`;
 }
 
 function prefixIds(markup, prefix) {
@@ -1424,7 +1425,7 @@ function viewBoxFit(par, w, h, width, height) {
   return {sx: s, sy: s, tx: (width - w * s) * f(align.slice(1, 4)), ty: (height - h * s) * f(align.slice(5, 8)), slice: mode === 'slice'};
 }
 
-function artwork(asset, index) {
+function artwork(asset, index, srcs) {
   const {width, height} = asset;
   if (asset.vector) {
     const {markup, viewBox: [x, y, w, h], par} = asset.vector;
@@ -1433,12 +1434,52 @@ function artwork(asset, index) {
     if (!fit.slice) return body;
     return `<clipPath id="l${index}-box"><rect x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}"/></clipPath><g clip-path="url(#l${index}-box)">${body}</g>`;
   }
-  return `<image x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}" preserveAspectRatio="none" href="${asset.src}" xlink:href="${asset.src}"/>`;
+  const src = srcs?.get(asset.id) || asset.src;
+  return `<image x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}" preserveAspectRatio="none" href="${src}" xlink:href="${src}"/>`;
+}
+
+/* Bitmaps vão no SVG com no máximo 2× o maior tamanho em que aparecem na animação
+   (nítido em tela retina). Uma foto de 2000 px exibida a 400 px não precisa ir inteira. */
+async function optimizedSources() {
+  const times = sampleTimes(compDuration());
+  const need = new Map();
+  for (const layer of state.layers) {
+    const asset = assets.get(layer.assetId);
+    if (!layer.visible || !asset || asset.vector || asset.src.startsWith('data:image/svg')) continue;
+    const peak = times.reduce((m, t) => Math.max(m, layerPose(layer, t).scale), layer.scale);
+    need.set(asset.id, Math.max(need.get(asset.id) || 0, peak));
+  }
+  const out = new Map();
+  for (const [id, peak] of need) {
+    const asset = assets.get(id);
+    const img = new Image();
+    img.src = asset.src;
+    await img.decode();
+    const factor = Math.min(1, 2 * peak * asset.width / img.naturalWidth);
+    if (factor > .75) continue; // ganho pequeno: mantém o original
+    const w = Math.max(1, Math.round(img.naturalWidth * factor));
+    const h = Math.max(1, Math.round(img.naturalHeight * factor));
+    // reduz pela metade em passos, para não perder qualidade
+    let source = img, sw = img.naturalWidth, sh = img.naturalHeight;
+    while (sw / 2 >= w * 1.2) {
+      const c = el('canvas', {width: Math.round(sw / 2), height: Math.round(sh / 2)});
+      const g = c.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(source, 0, 0, c.width, c.height);
+      source = c; sw = c.width; sh = c.height;
+    }
+    const c = el('canvas', {width: w, height: h});
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(source, 0, 0, w, h);
+    out.set(id, c.toDataURL(asset.src.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png', .92));
+  }
+  return out;
 }
 
 const escapeXml = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;'}[c]));
 
-function buildSvg() {
+function buildSvg(srcs = null) {
   const {width: W, height: H, background} = state.canvas;
   const dur = compDuration();
   const times = sampleTimes(dur);
@@ -1449,12 +1490,17 @@ function buildSvg() {
     if (!layer.visible || !asset) return;
     const poses = times.map(t => layerPose(layer, t));
     for (let i = 1; i < poses.length; i++) poses[i].angle += Math.round((poses[i - 1].angle - poses[i].angle) / 360) * 360;
-    const tr = channel('translate', times, dur, poses.map(p => [p.x, p.y]), [.05, .05], timing, v => `translate(${fmt(v[0], 3)} ${fmt(v[1], 3)})`, [layer.x, layer.y]);
-    const ro = channel('rotate', times, dur, poses.map(p => [p.angle]), [.05], timing, v => `rotate(${fmt(v[0], 3)})`, [layer.rotation]);
-    const sc = channel('scale', times, dur, poses.map(p => [Math.max(0, p.scale)]), [.0005], timing, v => `scale(${fmt(v[0], 4)})`, [layer.scale]);
-    const op = channel('opacity', times, dur, poses.map(p => [clamp(p.opacity, 0, 1)]), [.002], timing, v => fmt(v[0], 3), [layer.opacity]);
-    layers.push(`<g id="${escapeXml(('camada-' + (index + 1) + '-' + layer.name).replace(/[^\p{L}\p{N}_-]+/gu, '-'))}">` +
-      `<g transform="${tr.attr}">${tr.anim}<g transform="${ro.attr}">${ro.anim}<g transform="${sc.attr}">${sc.anim}<g opacity="${op.attr}">${op.anim}${artwork(asset, index)}</g></g></g></g></g>`);
+    const restScale = Math.max(.001, layer.scale);
+    const restOpacity = clamp(layer.opacity, 0, 1);
+    const tr = channel('translate', times, dur, poses.map(p => [p.x - layer.x, p.y - layer.y]), [0, 0], [.05, .05], timing);
+    const ro = channel('rotate', times, dur, poses.map(p => [p.angle - layer.rotation]), [0], [.05], timing);
+    const sc = channel('scale', times, dur, poses.map(p => [Math.max(0, p.scale) / restScale]), [1], [Math.max(.00005, .0005 / restScale)], timing);
+    // opacidade: a de repouso num grupo fixo; a animação, num grupo por dentro sem valor fixo
+    const op = channel('opacity', times, dur, poses.map(p => [restOpacity ? clamp(p.opacity, 0, 1) / restOpacity : 0]), [1], [.002], timing);
+    const opacityAttr = restOpacity < 1 ? ` opacity="${fmt(restOpacity, 3)}"` : '';
+    layers.push(`<g id="${escapeXml(('camada-' + (index + 1) + '-' + layer.name).replace(/[^\p{L}\p{N}_-]+/gu, '-'))}"${opacityAttr}>` +
+      `<g transform="translate(${fmt(layer.x, 3)} ${fmt(layer.y, 3)})">${tr}<g transform="rotate(${fmt(layer.rotation, 3)})">${ro}<g transform="scale(${fmt(restScale, 5)})">${sc}` +
+      (op ? `<g>${op}${artwork(asset, index, srcs)}</g>` : artwork(asset, index, srcs)) + `</g></g></g></g>`);
   });
   const bg = background ? `<rect width="${W}" height="${H}" fill="${escapeXml(background)}"/>` : '';
   return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="${NS}" xmlns:xlink="${XLINK}" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" overflow="hidden"><title>${escapeXml(state.name)}</title>${bg}${layers.join('')}</svg>`;
@@ -1489,9 +1535,13 @@ async function download(content, filename, type) {
 async function exportSvg() {
   settle();
   if (!state.layers.some(l => l.visible && assets.has(l.assetId))) return toast('Importe uma imagem para exportar.', {warn: true});
-  const svg = buildSvg();
+  let srcs = null;
+  try { srcs = await optimizedSources(); } catch { srcs = null; }
+  const svg = buildSvg(srcs);
   if (!await download(svg, safeFileName(state.name) + ' animado.svg', 'image/svg+xml;charset=utf-8')) return;
-  toast(`SVG exportado · ${state.canvas.width} × ${state.canvas.height} px · ${Math.max(1, Math.round(svg.length / 1024))} KB`);
+  const kb = svg.length / 1024;
+  const size = kb > 1024 ? `${num(kb / 1024, 1)} MB` : `${Math.max(1, Math.round(kb))} KB`;
+  toast(`SVG exportado · ${state.canvas.width} × ${state.canvas.height} px · ${size}` + (srcs?.size ? ' · imagens otimizadas para o tamanho exibido' : ''));
 }
 
 /* =========================================================================
