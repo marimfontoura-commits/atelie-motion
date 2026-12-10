@@ -1425,17 +1425,30 @@ function viewBoxFit(par, w, h, width, height) {
   return {sx: s, sy: s, tx: (width - w * s) * f(align.slice(1, 4)), ty: (height - h * s) * f(align.slice(5, 8)), slice: mode === 'slice'};
 }
 
+/* A arte ocupa de (0, 0) até (largura, altura): o canto superior esquerdo do grupo é a origem.
+   Alguns players (o do Figma) giram e escalam em torno do canto do grupo, e não da origem do SVG;
+   com os dois no mesmo ponto, todo leitor chega ao mesmo resultado. A âncora no centro é feita
+   pela posição (ver buildSvg). O retângulo invisível fixa os limites do grupo no tamanho da arte. */
 function artwork(asset, index, srcs) {
   const {width, height} = asset;
+  const bounds = `<rect width="${fmt(width)}" height="${fmt(height)}" fill="none"/>`;
   if (asset.vector) {
     const {markup, viewBox: [x, y, w, h], par} = asset.vector;
     const fit = viewBoxFit(par, w, h, width, height);
-    const body = `<g transform="translate(${fmt(-width / 2 + fit.tx)} ${fmt(-height / 2 + fit.ty)}) scale(${fmt(fit.sx, 6)} ${fmt(fit.sy, 6)}) translate(${fmt(-x)} ${fmt(-y)})">${prefixIds(markup, `l${index}-`)}</g>`;
-    if (!fit.slice) return body;
-    return `<clipPath id="l${index}-box"><rect x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}"/></clipPath><g clip-path="url(#l${index}-box)">${body}</g>`;
+    const body = `<g transform="translate(${fmt(fit.tx)} ${fmt(fit.ty)}) scale(${fmt(fit.sx, 6)} ${fmt(fit.sy, 6)}) translate(${fmt(-x)} ${fmt(-y)})">${prefixIds(markup, `l${index}-`)}</g>`;
+    if (!fit.slice) return bounds + body;
+    return `${bounds}<clipPath id="l${index}-box"><rect width="${fmt(width)}" height="${fmt(height)}"/></clipPath><g clip-path="url(#l${index}-box)">${body}</g>`;
   }
   const src = srcs?.get(asset.id) || asset.src;
-  return `<image x="${fmt(-width / 2)}" y="${fmt(-height / 2)}" width="${fmt(width)}" height="${fmt(height)}" preserveAspectRatio="none" href="${src}" xlink:href="${src}"/>`;
+  return `<image width="${fmt(width)}" height="${fmt(height)}" preserveAspectRatio="none" href="${src}" xlink:href="${src}"/>`;
+}
+
+/* Canto superior esquerdo da arte, na cena, para uma pose ancorada no centro:
+   centro − rotação(escala × meia arte). */
+function cornerOf(p, asset) {
+  const a = p.angle * PI / 180;
+  const hx = asset.width / 2 * p.scale, hy = asset.height / 2 * p.scale;
+  return [p.x - (Math.cos(a) * hx - Math.sin(a) * hy), p.y - (Math.sin(a) * hx + Math.cos(a) * hy)];
 }
 
 /* Bitmaps vão no SVG com no máximo 2× o maior tamanho em que aparecem na animação
@@ -1492,14 +1505,19 @@ function buildSvg(srcs = null) {
     for (let i = 1; i < poses.length; i++) poses[i].angle += Math.round((poses[i - 1].angle - poses[i].angle) / 360) * 360;
     const restScale = Math.max(.001, layer.scale);
     const restOpacity = clamp(layer.opacity, 0, 1);
-    const tr = channel('translate', times, dur, poses.map(p => [p.x - layer.x, p.y - layer.y]), [0, 0], [.05, .05], timing);
+    const rest = {x: layer.x, y: layer.y, angle: layer.rotation, scale: restScale};
+    const [cx, cy] = cornerOf(rest, asset);
+    const tr = channel('translate', times, dur, poses.map(p => {
+      const [x, y] = cornerOf({...p, scale: Math.max(0, p.scale)}, asset);
+      return [x - cx, y - cy];
+    }), [0, 0], [.05, .05], timing);
     const ro = channel('rotate', times, dur, poses.map(p => [p.angle - layer.rotation]), [0], [.05], timing);
     const sc = channel('scale', times, dur, poses.map(p => [Math.max(0, p.scale) / restScale]), [1], [Math.max(.00005, .0005 / restScale)], timing);
     // opacidade: a de repouso num grupo fixo; a animação, num grupo por dentro sem valor fixo
     const op = channel('opacity', times, dur, poses.map(p => [restOpacity ? clamp(p.opacity, 0, 1) / restOpacity : 0]), [1], [.002], timing);
     const opacityAttr = restOpacity < 1 ? ` opacity="${fmt(restOpacity, 3)}"` : '';
     layers.push(`<g id="${escapeXml(('camada-' + (index + 1) + '-' + layer.name).replace(/[^\p{L}\p{N}_-]+/gu, '-'))}"${opacityAttr}>` +
-      `<g transform="translate(${fmt(layer.x, 3)} ${fmt(layer.y, 3)})">${tr}<g transform="rotate(${fmt(layer.rotation, 3)})">${ro}<g transform="scale(${fmt(restScale, 5)})">${sc}` +
+      `<g transform="translate(${fmt(cx, 3)} ${fmt(cy, 3)})">${tr}<g transform="rotate(${fmt(layer.rotation, 3)})">${ro}<g transform="scale(${fmt(restScale, 5)})">${sc}` +
       (op ? `<g>${op}${artwork(asset, index, srcs)}</g>` : artwork(asset, index, srcs)) + `</g></g></g></g>`);
   });
   const bg = background ? `<rect width="${W}" height="${H}" fill="${escapeXml(background)}"/>` : '';

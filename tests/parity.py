@@ -133,6 +133,7 @@ async def main():
         figma = re.sub(r'<animateTransform (?![^>]*additive=)', '<animateTransform additive="sum" ', svg_path.read_text())
         (OUT / 'figma-sim.svg').write_text(figma)
         await sp.goto((OUT / 'figma-sim.svg').as_uri())
+        await sp.evaluate((D / 'figma_pivot.js').read_text())
         res = {}
         for t in times:
             await sp.evaluate(f'document.documentElement.pauseAnimations(); document.documentElement.setCurrentTime({t})')
